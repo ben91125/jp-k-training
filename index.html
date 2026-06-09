@@ -325,6 +325,7 @@
         let vocabList = [];
         let currentCard = null;
         let incomingVocabBuffer = []; 
+        let fetchInProgress = false;
         let currentKanaMode = 'hira'; 
         const kanaModeToggle = document.getElementById('kanaModeToggle');
 
@@ -620,6 +621,13 @@
                         <div>
                             <span class="text-gray-400 text-xs block font-mono">中文意思</span>
                             <span class="text-gray-300 block mt-1 text-xs sm:text-sm">${escapeHtml(item.meaning)}</span>
+                            ${item.sourceTitle || item.sourceSurface ? `
+                                <div class="mt-2 text-[10px] leading-relaxed text-gray-500 border-t border-gray-800/70 pt-1.5">
+                                    ${item.sourceTitle ? `<div>來源：<span class="text-amber-400">${escapeHtml(item.sourceTitle)}</span></div>` : ''}
+                                    ${item.sourceSurface ? `<div>原詞：<span class="text-cyan-400">${escapeHtml(item.sourceSurface)}</span></div>` : ''}
+                                    ${item.confidence ? `<div>信心：<span class="text-gray-300">${escapeHtml(item.confidence)}</span></div>` : ''}
+                                </div>
+                            ` : ''}
                             ${isDuplicate ? '<span class="text-[10px] text-amber-500 font-semibold bg-amber-950/40 px-1 py-0.5 rounded border border-amber-900/30 mt-1 inline-block">本地已存在</span>' : ''}
                         </div>
                     </div>
@@ -689,7 +697,81 @@
             }
         });
 
+        function normalizeFetchedItems(parsedJson) {
+            if (Array.isArray(parsedJson)) return parsedJson;
+            if (!parsedJson || typeof parsedJson !== 'object') return [];
+            if (Array.isArray(parsedJson.items)) return parsedJson.items;
+
+            const firstArrayKey = Object.keys(parsedJson).find(keyName => Array.isArray(parsedJson[keyName]));
+            return firstArrayKey ? parsedJson[firstArrayKey] : [];
+        }
+
+        function parseModelJson(rawText) {
+            let cleaned = String(rawText || '').trim();
+            cleaned = cleaned.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/i, '').trim();
+
+            try {
+                return JSON.parse(cleaned);
+            } catch {
+                const objectStart = cleaned.indexOf('{');
+                const objectEnd = cleaned.lastIndexOf('}');
+                if (objectStart !== -1 && objectEnd > objectStart) {
+                    return JSON.parse(cleaned.slice(objectStart, objectEnd + 1));
+                }
+
+                const arrayStart = cleaned.indexOf('[');
+                const arrayEnd = cleaned.lastIndexOf(']');
+                if (arrayStart !== -1 && arrayEnd > arrayStart) {
+                    return JSON.parse(cleaned.slice(arrayStart, arrayEnd + 1));
+                }
+
+                throw new Error('模型回傳不是有效 JSON');
+            }
+        }
+
+        function isLikelyKana(value) {
+            return /^[ぁ-んァ-ンー・、\s]+$/.test(String(value || '').trim());
+        }
+
+        function isLikelyRomaji(value) {
+            return /^[a-zA-Z\s-]+$/.test(String(value || '').trim());
+        }
+
+        function validateAiVocabItems(items) {
+            const seenKeys = new Set();
+            const normalizedItems = [];
+
+            items.forEach(item => {
+                if (!item || typeof item !== 'object') return;
+
+                const normalized = {
+                    sourceTitle: String(item.sourceTitle || '').trim(),
+                    sourceSurface: String(item.sourceSurface || item.kanji || item.kana || '').trim(),
+                    kanji: String(item.kanji || '').trim(),
+                    kana: String(item.kana || '').trim(),
+                    romaji: String(item.romaji || '').trim(),
+                    meaning: String(item.meaning || '').trim(),
+                    confidence: String(item.confidence || 'medium').trim().toLowerCase()
+                };
+
+                const uniqueKey = `${normalized.kanji}_${normalized.kana}`;
+                const hasRequiredFields = normalized.sourceTitle && normalized.sourceSurface && normalized.kana && normalized.romaji && normalized.meaning;
+                const isReasonableLength = normalized.sourceSurface.length <= 32 && normalized.kana.length <= 40 && normalized.meaning.length <= 80;
+
+                if (!hasRequiredFields || !isLikelyKana(normalized.kana) || !isLikelyRomaji(normalized.romaji) || !isReasonableLength || seenKeys.has(uniqueKey)) {
+                    return;
+                }
+
+                seenKeys.add(uniqueKey);
+                normalizedItems.push(normalized);
+            });
+
+            return normalizedItems;
+        }
+
         fetchBtn.addEventListener('click', async () => {
+            if (fetchInProgress) return;
+
             const key = apiKeyInput.value.trim();
             const kw = keywordInput.value.trim();
             const selectedModel = modelSelect.value;
@@ -700,24 +782,48 @@
                 return;
             }
 
+            fetchInProgress = true;
             fetchBtn.setAttribute('disabled', 'true');
             fetchBtnText.innerText = 'AI 思考中...';
+            previewModal.classList.add('hidden');
+            previewListContainer.innerHTML = '';
+            incomingVocabBuffer = [];
             showAlert('正在進行字庫聯想落地...', 'info');
 
-            const systemPrompt = `你是一個精通動漫音樂、J-POP 與日K(日文KTV)文化的日文老師。
-使用者的核心目的是「藉由他們喜歡的作品/樂團歌曲歌詞，來練習五十音、拗音、促音、長音的直覺認讀」。
+            const systemPrompt = `你是一個日文 KTV 五十音訓練字庫編輯。使用者會輸入作品名、系列名、歌手名、樂團名、歌曲名或主題。你的任務不是逐字考證歌詞，而是產生一包「可審查、可練習、足量」的日文候選字庫。
 
-當使用者輸入關鍵字（可能為樂團名、樂曲名或作品名，例如：BanG Dream!、MyGO!!!!!、殘酷天使的行動綱領 等）時，請嚴格執行以下步驟：
+請先依關鍵字擴展查找範圍：
+- 作品/系列：歷代 OP、ED、插曲、劇場版主題曲、代表角色曲、作品標題、角色名、招式名、地名、組織名、核心術語。
+- 歌手/樂團：最知名且適合日K的代表曲、曲名、常見歌詞詞彙、藝名或團名相關詞。
+- 歌曲名：該曲標題、可合理聯想到的代表詞彙、適合五十音訓練的短詞。
 
-1. 檢索與定位：精確定位該作品、樂團或樂曲最著名的核心代表歌曲（至少參考 2-3 首核心歌曲的完整歌詞文本）。
-2. 歌詞文本提取：從這些真實歌詞中，挑選出最具代表性、高頻出現、且日K唱歌時最常看到的 30 個日文單字。
-3. 五十音練習優化：這 30 個單字必須刻意混合包含「清音、濁音、拗音（如 しゃ、きゅ）、促音（っ）或長音（ー）」的詞彙，以利全面認讀練習。
-4. 嚴格杜絕幻覺：禁止憑空捏造無關的單字。若該關鍵字為特定樂團/作品，提取的單字必須 100% 來自該樂團/作品相關歌曲的歌詞或核心專有名詞。
+數量與組成：
+1. 回傳 60 到 80 個候選，目標是讓前端過濾後仍保留約 50 個可用詞。
+2. 大型作品或長壽系列必須分散來源，不要只集中在一首歌或一批角色。
+3. 請盡量平衡四類：歌詞常見短詞、OP/ED/標題相關詞、角色/術語等專有名詞、五十音練習價值高的詞。
 
-嚴格以下列標準 JSON 陣列格式回傳，不要包含任何額外解說、引言、Markdown 標籤（如 \`\`\`json）：
-[
-  { "kanji": "漢字(若無則留空 \"\")", "kana": "全假名", "romaji": "羅馬拼音", "meaning": "中文意思" }
-]`;
+品質規則：
+1. 不要回完整歌詞句子；sourceSurface 只放單字、角色名、術語或很短詞組。
+2. sourceTitle 填「歌曲名 / 作品名 / 角色來源 / 代表曲名」，讓使用者可以人工審查來源。
+3. meaning 必須對使用者有用。若是角色、地名、招式、組織、術語等專有名詞，meaning 必須填繁體中文常見譯名或清楚對照；禁止只寫「角色名字」「角色名」「地名」「招式名」「專有名詞」。
+4. 例：Hunter x Hunter 的 ゴン meaning 應為「小傑」，キルア meaning 應為「奇犽」，クラピカ meaning 應為「酷拉皮卡」，ヒソカ meaning 應為「西索」。
+5. kana 必須是全平假名或片假名；romaji 必須使用 ASCII 羅馬拼音，不要使用重音符號或長音符號。
+6. confidence 只能是 "high"、"medium"、"low"。如果只是合理推薦但不是非常確定，可標 medium；不要因為不完美就省略太多。
+
+嚴格回傳 JSON object，不要包含 Markdown 或解說：
+{
+  "items": [
+    {
+      "sourceTitle": "歌曲名、作品名、角色來源或代表曲名",
+      "sourceSurface": "日文原詞、角色名、術語或短詞",
+      "kanji": "漢字；沒有漢字就空字串",
+      "kana": "全假名讀音",
+      "romaji": "羅馬拼音",
+      "meaning": "繁體中文意思；專有名詞要填常見譯名或清楚對照",
+      "confidence": "high 或 medium 或 low"
+    }
+  ]
+}`;
 
             try {
                 let fetchedArray = null;
@@ -737,17 +843,14 @@
                                 { role: 'user', content: `關鍵字：${kw}` }
                             ],
                             temperature: 0.3,
+                            max_tokens: 12000,
                             response_format: { type: 'json_object' }
                         })
                     });
                     if (!response.ok) throw new Error(`HTTP 錯誤: ${response.status}`);
                     const responseData = await response.json();
-                    let parsedJson = JSON.parse(responseData.choices[0].message.content.trim());
-                    if (!Array.isArray(parsedJson) && typeof parsedJson === 'object') {
-                        const firstArrayKey = Object.keys(parsedJson).find(keyName => Array.isArray(parsedJson[keyName]));
-                        if (firstArrayKey) parsedJson = parsedJson[firstArrayKey];
-                    }
-                    fetchedArray = parsedJson;
+                    const parsedJson = parseModelJson(responseData.choices[0].message.content);
+                    fetchedArray = normalizeFetchedItems(parsedJson);
                 } else {
                     const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${selectedModel}:generateContent?key=${key}`, {
                         method: 'POST',
@@ -758,22 +861,23 @@
                     });
                     if (!response.ok) throw new Error(`HTTP 錯誤: ${response.status}`);
                     const responseData = await response.json();
-                    let rawText = responseData.candidates[0].content.parts[0].text.trim();
-                    rawText = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```$/, '').trim();
-                    fetchedArray = JSON.parse(rawText);
+                    fetchedArray = normalizeFetchedItems(parseModelJson(responseData.candidates[0].content.parts[0].text));
                 }
 
                 if (!Array.isArray(fetchedArray)) throw new Error('AI 回傳格式不是 JSON 陣列');
 
-                const validatedArray = fetchedArray.filter(item => item && item.kana && item.romaji && item.meaning);
+                const validatedArray = validateAiVocabItems(fetchedArray);
                 if (validatedArray.length === 0) throw new Error('AI 回傳內容缺少必要欄位');
 
                 openPreviewModal(validatedArray);
-                showAlert('字庫獲取完畢，請在彈窗審查單字。', 'info');
+                const rejectedCount = fetchedArray.length - validatedArray.length;
+                const filterNote = rejectedCount > 0 ? `，已過濾 ${rejectedCount} 筆格式不合或重複資料` : '';
+                showAlert(`字庫獲取完畢${filterNote}，請在彈窗審查來源。`, 'info');
             } catch (err) {
                 console.error(err);
                 showAlert('抓取或解析失敗。', 'error');
             } finally {
+                fetchInProgress = false;
                 fetchBtn.removeAttribute('disabled');
                 fetchBtnText.innerText = '線上抓取單字落地';
             }
